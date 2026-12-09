@@ -6,6 +6,8 @@ import datetime
 import pytz
 import random
 import io
+import re
+import unicodedata
 from database import get_db
 
 class WeeklyReports(commands.Cog):
@@ -738,8 +740,17 @@ class WeeklyReports(commands.Cog):
 
             chart_h_ch = 220
 
+            def clean_channel_label(name):
+                # Fontta olmayan emoji/sembolleri çıkar (grafikte boş kutu olarak görünüyorlardı)
+                cleaned = ''.join(
+                    ch for ch in name
+                    if unicodedata.category(ch) not in ('So', 'Sk', 'Cs', 'Cf', 'Mn')
+                )
+                cleaned = re.sub(r'^[\W_]+|[\W_]+$', '', cleaned)
+                return cleaned or name
+
             if top_channels:
-                ch_names = [f"#{c['channel_name'][:25]}" for c in top_channels]
+                ch_names = [f"#{clean_channel_label(c['channel_name'])[:25]}" for c in top_channels]
                 ch_vals = [c['total_messages'] for c in top_channels]
                 ch_colors = [ACCENT_HEX, PURPLE_HEX, CYAN_HEX, GREEN_HEX, AMBER_HEX, RED_HEX]
 

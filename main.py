@@ -175,7 +175,7 @@ async def on_message(message):
         return
     
     # Sadece belirlediğimiz kategorilerdeki kanalları takip et
-    SOHBET_CATEGORY_ID = 1029089768287510588
+    SOHBET_CATEGORY_ID = 1029089765351497798
     EGLENCE_CATEGORY_ID = 1036080439942713365
     
     # Mesajın hangi kategoride olduğunu kontrol et
