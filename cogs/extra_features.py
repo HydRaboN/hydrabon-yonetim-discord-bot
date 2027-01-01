@@ -26,6 +26,7 @@ class ExtraFeatures(commands.Cog):
         self.START_VOICE_CHANNEL_ID = 1173008264225619988
         self.created_channels = []  # Oluşturulan kanalları takip etmek için liste
         self.channel_owners = {}  # Kanal ID'sini ve sahibinin ID'sini tutan sözlük
+        self.pending_room_users = set()  # Şu anda özel odası oluşturulan kullanıcı ID'leri
         self.GUILD_ID = 1029088146752815138
         self.LOG_CHANNEL_ID = 1362825644550914263  # Yetkili sohbet kanalı ID'si
         self.KURUCU_ROLE_ID = 1029089723110674463  # Kurucu rolü ID'si
@@ -1278,8 +1279,20 @@ class ExtraFeatures(commands.Cog):
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
         """Ses kanalı hareketlerini takip eder ve özel kanallar oluşturur"""
-        # Kullanıcı START_VOICE_CHANNEL_ID kanalına katıldıysa
-        if after.channel and after.channel.id == self.START_VOICE_CHANNEL_ID:
+        # Bu event mikrofon/kulaklık/yayın/kamera değişikliklerinde de tetiklenir.
+        # Yalnızca kanala gerçekten yeni girildiyse oda oluştur.
+        joined_start_channel = (
+            after.channel is not None
+            and after.channel.id == self.START_VOICE_CHANNEL_ID
+            and (before.channel is None or before.channel.id != after.channel.id)
+        )
+        
+        # Oda oluşturulurken çık-gir yapan kullanıcıya ikinci bir oda açma
+        if joined_start_channel and member.id not in self.pending_room_users:
+            self.pending_room_users.add(member.id)
+            new_channel = None
+            moved = False
+            
             # Kullanıcı adıyla yeni bir kanal oluştur
             guild = member.guild
             category = after.channel.category
@@ -1313,9 +1326,19 @@ class ExtraFeatures(commands.Cog):
                 # Kanal sahibini kaydet
                 self.channel_owners[new_channel.id] = member.id
                 
-                # Kullanıcıyı yeni kanala taşı
-                await member.move_to(new_channel)
+                # Kullanıcı hâlâ başlangıç kanalındaysa yeni kanala taşı
+                # (oda oluşturulurken ayrıldıysa veya başka kanala geçtiyse sürükleme)
+                voice = member.voice
+                if voice and voice.channel and voice.channel.id == self.START_VOICE_CHANNEL_ID:
+                    await member.move_to(new_channel)
+                    moved = True
                 
+            except discord.HTTPException as e:
+                print(f"Kanal oluşturulurken hata: {e}")
+            finally:
+                self.pending_room_users.discard(member.id)
+            
+            if moved:
                 # Özel oda oluşturma kaydını veritabanına ekle
                 try:
                     db = await get_db()
@@ -1328,9 +1351,15 @@ class ExtraFeatures(commands.Cog):
                     )
                 except Exception as e:
                     print(f"Özel oda log kaydedilirken hata: {e}")
-                
-            except discord.HTTPException as e:
-                print(f"Kanal oluşturulurken hata: {e}")
+            elif new_channel is not None and len(new_channel.members) == 0:
+                # Kullanıcı taşınamadı: odaya kimse girip çıkmayacağı için
+                # aşağıdaki temizlik hiç tetiklenmez, boş odayı burada sil
+                try:
+                    await new_channel.delete()
+                    self.created_channels.remove(new_channel.id)
+                    self.channel_owners.pop(new_channel.id, None)
+                except discord.HTTPException as e:
+                    print(f"Boş özel oda silinirken hata: {e}")
         
         # Kullanıcı çıkış yaptığında, kanal boş kaldıysa ve bizim oluşturduğumuz bir kanalsa sil
         if before.channel and before.channel.id in self.created_channels:
