@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Linux sunucuda çalışan script'ler her zaman LF olmalı
+*.sh text eol=lf
