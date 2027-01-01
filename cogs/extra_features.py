@@ -28,10 +28,10 @@ class ExtraFeatures(commands.Cog):
         self.channel_owners = {}  # Kanal ID'sini ve sahibinin ID'sini tutan sözlük
         self.pending_room_users = {}  # Odasına yerleştirilmekte olan kullanıcılar: {kullanıcı ID: son kanal değişikliği zamanı}
         self.reserved_rooms = set()  # Sahibi yerleştirilirken silinmemesi gereken oda ID'leri
-        self.ROOM_SETTLE_SECONDS = 1.5  # Taşımadan önce kullanıcının aynı kanalda sabit kalması gereken süre
-        self.ROOM_SETTLE_MAX_SECONDS = 15  # Sabitlenme için en fazla bekleme süresi
-        self.ROOM_MOVE_ATTEMPTS = 3  # Kullanıcıyı odasına taşıma deneme sayısı
-        self.ROOM_EMPTY_GRACE_SECONDS = 3  # Boşalan oda silinmeden önceki bekleme süresi
+        self.ROOM_RETRY_SECONDS = 0.5  # Başlangıç kanalına geri dönen kullanıcı bu kadar süre orada kalırsa tekrar taşınır
+        self.ROOM_WATCH_SECONDS = 1.5  # Taşınan kullanıcı bu kadar süre yerinde kalırsa yerleşmiş sayılır
+        self.ROOM_MAX_SECONDS = 15  # Bir yerleştirmenin en fazla sürebileceği süre
+        self.ROOM_MOVE_ATTEMPTS = 8  # Kullanıcıyı odasına taşıma deneme sayısı
         self.GUILD_ID = 1029088146752815138
         self.LOG_CHANNEL_ID = 1362825644550914263  # Yetkili sohbet kanalı ID'si
         self.KURUCU_ROLE_ID = 1029089723110674463  # Kurucu rolü ID'si
@@ -1308,12 +1308,11 @@ class ExtraFeatures(commands.Cog):
             await self.delete_room_if_empty(before.channel)
 
     async def place_in_private_room(self, member, category):
-        """Kullanıcıya tek bir özel oda hazırlar ve onu odaya yerleştirir.
+        """Kullanıcıya tek bir özel oda hazırlar ve onu odaya taşır.
         
-        Discord istemcisi, kanala girdikten hemen sonra taşınan kullanıcıyı başlangıç
-        kanalı ile odası arasında birkaç kez götürüp getirebiliyor. Her dönüşte yeni oda
-        açıp tekrar taşımak bunu sonsuz döngüye çevirir; bu yüzden kullanıcı bir kanalda
-        sabit kalana kadar beklenir ve hep aynı oda kullanılır.
+        Bazı Discord istemcileri, taşınan kullanıcıyı başlangıç kanalına geri götürüyor.
+        Böyle bir geri dönüşte yeni oda açılmaz, kullanıcı aynı odaya tekrar taşınır.
+        Geri dönmeyen kullanıcılar beklemeden, tek seferde taşınır.
         
         Returns:
             discord.VoiceChannel | None: Kullanılan oda, oluşturulamadıysa None
@@ -1327,46 +1326,46 @@ class ExtraFeatures(commands.Cog):
                 print(f"Kanal oluşturulurken hata: {e}")
                 return None
         
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.ROOM_MAX_SECONDS
         self.reserved_rooms.add(room.id)
         try:
             for _ in range(self.ROOM_MOVE_ATTEMPTS):
-                await self.wait_until_settled(member.id)
-                
                 # Odasına yerleştiyse, ayrıldıysa veya başka kanala geçtiyse dokunma
-                voice = member.voice
-                if not voice or not voice.channel or voice.channel.id != self.START_VOICE_CHANNEL_ID:
+                if not self.in_start_channel(member) or loop.time() >= deadline:
                     break
                 
                 try:
                     await member.move_to(room)
+                    if needs_log:
+                        needs_log = False
+                        await self.log_private_room(member, room)
                 except discord.HTTPException as e:
                     print(f"Kullanıcı özel odasına taşınırken hata: {e}")
-                    continue
-                finally:
-                    # Sabitlenme süresi taşımadan sonra yeniden başlasın
-                    self.pending_room_users[member.id] = asyncio.get_running_loop().time()
                 
-                if needs_log:
-                    needs_log = False
-                    await self.log_private_room(member, room)
-            else:
-                # Son taşımanın sonucu da kesinleşsin
-                await self.wait_until_settled(member.id)
+                self.pending_room_users[member.id] = loop.time()
+                await self.wait_until_settled(member, deadline)
         finally:
             self.reserved_rooms.discard(room.id)
         
         return room
 
-    async def wait_until_settled(self, user_id):
-        """Kullanıcı bir süre kanal değiştirmeyene kadar bekler"""
+    def in_start_channel(self, member):
+        """Kullanıcı şu anda özel oda oluşturma kanalında mı"""
+        voice = member.voice
+        return bool(voice and voice.channel and voice.channel.id == self.START_VOICE_CHANNEL_ID)
+
+    async def wait_until_settled(self, member, deadline):
+        """Taşınan kullanıcı bulunduğu kanalda sabit kalana kadar bekler"""
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.ROOM_SETTLE_MAX_SECONDS
         while True:
+            quiet = self.ROOM_RETRY_SECONDS if self.in_start_channel(member) else self.ROOM_WATCH_SECONDS
             now = loop.time()
-            remaining = min(self.pending_room_users[user_id] + self.ROOM_SETTLE_SECONDS, deadline) - now
+            remaining = min(self.pending_room_users[member.id] + quiet, deadline) - now
             if remaining <= 0:
                 return
-            await asyncio.sleep(remaining)
+            # Kullanıcı bu sırada kanal değiştirebilir, kısa aralıklarla yeniden bak
+            await asyncio.sleep(min(remaining, 0.1))
 
     def find_empty_owned_room(self, member):
         """Kullanıcının henüz silinmemiş boş odasını döndürür"""
@@ -1417,9 +1416,7 @@ class ExtraFeatures(commands.Cog):
             print(f"Özel oda log kaydedilirken hata: {e}")
 
     async def delete_room_if_empty(self, channel):
-        """Bot'un oluşturduğu oda kısa bir süre sonra hâlâ boşsa siler"""
-        await asyncio.sleep(self.ROOM_EMPTY_GRACE_SECONDS)
-        
+        """Bot'un oluşturduğu oda boşsa siler"""
         if (
             channel.id not in self.created_channels
             or channel.id in self.reserved_rooms
