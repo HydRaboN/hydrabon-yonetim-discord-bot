@@ -26,7 +26,12 @@ class ExtraFeatures(commands.Cog):
         self.START_VOICE_CHANNEL_ID = 1173008264225619988
         self.created_channels = []  # Oluşturulan kanalları takip etmek için liste
         self.channel_owners = {}  # Kanal ID'sini ve sahibinin ID'sini tutan sözlük
-        self.pending_room_users = set()  # Şu anda özel odası oluşturulan kullanıcı ID'leri
+        self.pending_room_users = {}  # Odasına yerleştirilmekte olan kullanıcılar: {kullanıcı ID: son kanal değişikliği zamanı}
+        self.reserved_rooms = set()  # Sahibi yerleştirilirken silinmemesi gereken oda ID'leri
+        self.ROOM_SETTLE_SECONDS = 1.5  # Taşımadan önce kullanıcının aynı kanalda sabit kalması gereken süre
+        self.ROOM_SETTLE_MAX_SECONDS = 15  # Sabitlenme için en fazla bekleme süresi
+        self.ROOM_MOVE_ATTEMPTS = 3  # Kullanıcıyı odasına taşıma deneme sayısı
+        self.ROOM_EMPTY_GRACE_SECONDS = 3  # Boşalan oda silinmeden önceki bekleme süresi
         self.GUILD_ID = 1029088146752815138
         self.LOG_CHANNEL_ID = 1362825644550914263  # Yetkili sohbet kanalı ID'si
         self.KURUCU_ROLE_ID = 1029089723110674463  # Kurucu rolü ID'si
@@ -1279,109 +1284,167 @@ class ExtraFeatures(commands.Cog):
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
         """Ses kanalı hareketlerini takip eder ve özel kanallar oluşturur"""
-        # Bu event mikrofon/kulaklık/yayın/kamera değişikliklerinde de tetiklenir.
-        # Yalnızca kanala gerçekten yeni girildiyse oda oluştur.
-        joined_start_channel = (
-            after.channel is not None
-            and after.channel.id == self.START_VOICE_CHANNEL_ID
-            and (before.channel is None or before.channel.id != after.channel.id)
-        )
+        # Bu event mikrofon/kulaklık/yayın/kamera değişikliklerinde de tetiklenir
+        if before.channel == after.channel:
+            return
         
-        # Oda oluşturulurken çık-gir yapan kullanıcıya ikinci bir oda açma
-        if joined_start_channel and member.id not in self.pending_room_users:
-            self.pending_room_users.add(member.id)
-            new_channel = None
-            moved = False
-            
-            # Kullanıcı adıyla yeni bir kanal oluştur
-            guild = member.guild
-            category = after.channel.category
-            
+        if member.id in self.pending_room_users:
+            # Kullanıcı zaten odasına yerleştiriliyor: yeni oda açma, yalnızca hareketi not et
+            self.pending_room_users[member.id] = asyncio.get_running_loop().time()
+        elif after.channel and after.channel.id == self.START_VOICE_CHANNEL_ID:
+            self.pending_room_users[member.id] = asyncio.get_running_loop().time()
+            room = None
             try:
-                # Kanal için izinleri oluştur - Artık tüm kullanıcılar için aynı sistem
-                overwrites = {
-                    guild.default_role: discord.PermissionOverwrite(connect=True)  # Herkes için açık başlat
-                }
-                
-                # Kayıtsız Üye rolü için kanal görüntüleme ve bağlanma izni kapat
-                kayitsiz_role = guild.get_role(1428496119213588521)
-                if kayitsiz_role:
-                    overwrites[kayitsiz_role] = discord.PermissionOverwrite(view_channel=False, connect=False)
-                
-                # Kanal sahibi her zaman girebilir
-                overwrites[member] = discord.PermissionOverwrite(connect=True)
-                
-                # Kullanıcı adını kullanarak yeni kanal oluştur
-                new_channel = await guild.create_voice_channel(
-                    name=f"{member.display_name}",
-                    category=category,
-                    bitrate=64000,  # 64 kbps kalite
-                    user_limit=0,  # Sınırsız kullanıcı
-                    overwrites=overwrites
-                )
-                
-                # Kanalı oluşturulan kanallar listesine ekle
-                self.created_channels.append(new_channel.id)
-                
-                # Kanal sahibini kaydet
-                self.channel_owners[new_channel.id] = member.id
-                
-                # Kullanıcı hâlâ başlangıç kanalındaysa yeni kanala taşı
-                # (oda oluşturulurken ayrıldıysa veya başka kanala geçtiyse sürükleme)
-                voice = member.voice
-                if voice and voice.channel and voice.channel.id == self.START_VOICE_CHANNEL_ID:
-                    await member.move_to(new_channel)
-                    moved = True
-                
+                room = await self.place_in_private_room(member, after.channel.category)
+            finally:
+                self.pending_room_users.pop(member.id, None)
+            
+            # Kullanıcı odasına yerleşmediyse boş odayı temizle
+            if room:
+                await self.delete_room_if_empty(room)
+        
+        # Kullanıcı bizim oluşturduğumuz bir odadan çıktıysa ve oda boşaldıysa sil
+        if before.channel and before.channel.id in self.created_channels:
+            await self.delete_room_if_empty(before.channel)
+
+    async def place_in_private_room(self, member, category):
+        """Kullanıcıya tek bir özel oda hazırlar ve onu odaya yerleştirir.
+        
+        Discord istemcisi, kanala girdikten hemen sonra taşınan kullanıcıyı başlangıç
+        kanalı ile odası arasında birkaç kez götürüp getirebiliyor. Her dönüşte yeni oda
+        açıp tekrar taşımak bunu sonsuz döngüye çevirir; bu yüzden kullanıcı bir kanalda
+        sabit kalana kadar beklenir ve hep aynı oda kullanılır.
+        
+        Returns:
+            discord.VoiceChannel | None: Kullanılan oda, oluşturulamadıysa None
+        """
+        room = self.find_empty_owned_room(member)
+        needs_log = room is None
+        if room is None:
+            try:
+                room = await self.create_private_room(member, category)
             except discord.HTTPException as e:
                 print(f"Kanal oluşturulurken hata: {e}")
-            finally:
-                self.pending_room_users.discard(member.id)
-            
-            if moved:
-                # Özel oda oluşturma kaydını veritabanına ekle
-                try:
-                    db = await get_db()
-                    await db.add_private_room_log(
-                        guild_id=guild.id,
-                        user_id=member.id,
-                        username=str(member),
-                        channel_id=new_channel.id,
-                        channel_name=new_channel.name
-                    )
-                except Exception as e:
-                    print(f"Özel oda log kaydedilirken hata: {e}")
-            elif new_channel is not None and len(new_channel.members) == 0:
-                # Kullanıcı taşınamadı: odaya kimse girip çıkmayacağı için
-                # aşağıdaki temizlik hiç tetiklenmez, boş odayı burada sil
-                try:
-                    await new_channel.delete()
-                    self.created_channels.remove(new_channel.id)
-                    self.channel_owners.pop(new_channel.id, None)
-                except discord.HTTPException as e:
-                    print(f"Boş özel oda silinirken hata: {e}")
+                return None
         
-        # Kullanıcı çıkış yaptığında, kanal boş kaldıysa ve bizim oluşturduğumuz bir kanalsa sil
-        if before.channel and before.channel.id in self.created_channels:
-            # Kanalda kimse kalmadıysa ve bot'un oluşturduğu bir kanalsa sil
-            if len(before.channel.members) == 0:
+        self.reserved_rooms.add(room.id)
+        try:
+            for _ in range(self.ROOM_MOVE_ATTEMPTS):
+                await self.wait_until_settled(member.id)
+                
+                # Odasına yerleştiyse, ayrıldıysa veya başka kanala geçtiyse dokunma
+                voice = member.voice
+                if not voice or not voice.channel or voice.channel.id != self.START_VOICE_CHANNEL_ID:
+                    break
+                
                 try:
-                    channel_id = before.channel.id
-                    await before.channel.delete()
-                    
-                    # Özel oda silinme zamanını veritabanına kaydet
-                    try:
-                        db = await get_db()
-                        await db.update_private_room_deleted(channel_id)
-                    except Exception as e:
-                        print(f"Özel oda silinme zamanı güncellenirken hata: {e}")
-                    
-                    # Listelerden kaldır
-                    self.created_channels.remove(channel_id)
-                    if channel_id in self.channel_owners:
-                        del self.channel_owners[channel_id]
+                    await member.move_to(room)
                 except discord.HTTPException as e:
-                    print(f"Kanal silinirken hata: {e}")
+                    print(f"Kullanıcı özel odasına taşınırken hata: {e}")
+                    continue
+                finally:
+                    # Sabitlenme süresi taşımadan sonra yeniden başlasın
+                    self.pending_room_users[member.id] = asyncio.get_running_loop().time()
+                
+                if needs_log:
+                    needs_log = False
+                    await self.log_private_room(member, room)
+            else:
+                # Son taşımanın sonucu da kesinleşsin
+                await self.wait_until_settled(member.id)
+        finally:
+            self.reserved_rooms.discard(room.id)
+        
+        return room
+
+    async def wait_until_settled(self, user_id):
+        """Kullanıcı bir süre kanal değiştirmeyene kadar bekler"""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.ROOM_SETTLE_MAX_SECONDS
+        while True:
+            now = loop.time()
+            remaining = min(self.pending_room_users[user_id] + self.ROOM_SETTLE_SECONDS, deadline) - now
+            if remaining <= 0:
+                return
+            await asyncio.sleep(remaining)
+
+    def find_empty_owned_room(self, member):
+        """Kullanıcının henüz silinmemiş boş odasını döndürür"""
+        for channel_id, owner_id in self.channel_owners.items():
+            if owner_id == member.id and channel_id in self.created_channels:
+                channel = member.guild.get_channel(channel_id)
+                if channel and len(channel.members) == 0:
+                    return channel
+        return None
+
+    async def create_private_room(self, member, category):
+        """Kullanıcı adına yeni bir özel ses kanalı oluşturur"""
+        guild = member.guild
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(connect=True),  # Herkes için açık başlat
+            member: discord.PermissionOverwrite(connect=True)  # Kanal sahibi her zaman girebilir
+        }
+        
+        # Kayıtsız Üye rolü için kanal görüntüleme ve bağlanma izni kapat
+        kayitsiz_role = guild.get_role(1428496119213588521)
+        if kayitsiz_role:
+            overwrites[kayitsiz_role] = discord.PermissionOverwrite(view_channel=False, connect=False)
+        
+        channel = await guild.create_voice_channel(
+            name=f"{member.display_name}",
+            category=category,
+            bitrate=64000,  # 64 kbps kalite
+            user_limit=0,  # Sınırsız kullanıcı
+            overwrites=overwrites
+        )
+        
+        self.created_channels.append(channel.id)
+        self.channel_owners[channel.id] = member.id
+        return channel
+
+    async def log_private_room(self, member, room):
+        """Özel oda oluşturma kaydını veritabanına ekler"""
+        try:
+            db = await get_db()
+            await db.add_private_room_log(
+                guild_id=member.guild.id,
+                user_id=member.id,
+                username=str(member),
+                channel_id=room.id,
+                channel_name=room.name
+            )
+        except Exception as e:
+            print(f"Özel oda log kaydedilirken hata: {e}")
+
+    async def delete_room_if_empty(self, channel):
+        """Bot'un oluşturduğu oda kısa bir süre sonra hâlâ boşsa siler"""
+        await asyncio.sleep(self.ROOM_EMPTY_GRACE_SECONDS)
+        
+        if (
+            channel.id not in self.created_channels
+            or channel.id in self.reserved_rooms
+            or len(channel.members) > 0
+        ):
+            return
+        
+        # Aynı anda gelen ikinci bir çıkış event'i odayı tekrar silmeye çalışmasın
+        self.created_channels.remove(channel.id)
+        try:
+            await channel.delete()
+        except discord.NotFound:
+            pass  # Oda zaten elle silinmiş
+        except discord.HTTPException as e:
+            print(f"Kanal silinirken hata: {e}")
+            self.created_channels.append(channel.id)
+            return
+        self.channel_owners.pop(channel.id, None)
+        
+        # Özel oda silinme zamanını veritabanına kaydet
+        try:
+            db = await get_db()
+            await db.update_private_room_deleted(channel.id)
+        except Exception as e:
+            print(f"Özel oda silinme zamanı güncellenirken hata: {e}")
 
     # Özel ses kanalı yönetim komutları
     @app_commands.command(name="limit", description="Özel odanın üye limitini ayarlar")
